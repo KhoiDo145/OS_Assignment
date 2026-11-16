@@ -1,0 +1,26 @@
+# Compiler and simulation output
+/obj/
+/paging-basic/build/
+*.o
+*.obj
+*.a
+*.exe
+*.dll
+*.vcd
+/os
+/sched
+/mem
+/dma_testbench
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local environment and editor settings
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

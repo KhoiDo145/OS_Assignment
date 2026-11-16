@@ -1,0 +1,9 @@
+{
+  "src/mm64.c": "b661aa15502af865e517e9f86922e8b63d87df767d83eeaeb5cc83ae7892a0cc",
+  "include/os-cfg.h": "090aa4efced5b203622047da85c89b669eba8f0a0084fd4a6e50941e47e5662d",
+  "src/cpu.c": "bc0b553bf6eb0909569826fce3c8ef9b57d26bfd862bc0bff87e0b8cfb44dd01",
+  "Makefile": "6a4707d335b760b12de1f90e85f42767fc7ee1361a8bf2ec2346c80977ff327b",
+  "src/sched.c": "f690568a9ec9afc5ae6e908879819fbc3feeaca427223bc82951020b9ffb2d65",
+  "src/queue.c": "e1bf7c3d3acc25431d3db148a5ecbca3706606a620430605041f3644db407a0f",
+  "src/os.c": "4f21ea3cf1aa263da3255829853222bf2e93e524c8d7471f3cee9bad6bb67f79"
+}
