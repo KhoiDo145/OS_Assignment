@@ -1,6 +1,7 @@
 # Compiler and simulation output
 /obj/
-/paging-basic/build/
+/paging-basic/
+/README_PAGING_CHANGES.md
 *.o
 *.obj
 *.a
