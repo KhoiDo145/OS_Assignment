@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-/* Forward declaration */
+
 struct pcb_t;
 
 /*
@@ -29,6 +29,8 @@ struct pcb_t;
  * length: number of bytes to copy
  */
 int do_dma(struct pcb_t *caller, uint64_t source, uint64_t destination, uint64_t length);
+int dma_enqueue_request(uint64_t src_pa, uint64_t dst_pa, uint64_t length);
+int dma_range_busy(uint64_t address, uint64_t length);
 
 #ifdef __cplusplus
 }

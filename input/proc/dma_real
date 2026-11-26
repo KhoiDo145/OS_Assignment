@@ -1,0 +1,7 @@
+0 6
+alloc 64 1
+alloc 64 2
+write 170 1 0
+dma_memcpy 1 2 0 4
+read 2 0 3
+free 1

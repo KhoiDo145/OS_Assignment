@@ -13,10 +13,12 @@
 #include "mm.h"
 #include "syscall.h"
 #include "libmem.h"
+#include "sysbus.h"
 
 int calc(struct pcb_t *proc)
 {
-	return ((unsigned long)proc & 0UL);
+	(void)proc;
+	return 0;
 }
 
 int alloc(struct pcb_t *proc, uint32_t size, uint32_t reg_index)
@@ -38,7 +40,7 @@ int free_data(struct pcb_t *proc, uint32_t reg_index)
 	return free_mem(proc->regs[reg_index], proc);
 }
 
-int read(
+static int cpu_read(
 	struct pcb_t *proc, // Process executing the instruction
 	uint32_t source,	// Index of source register
 	uint32_t offset,	// Source address = [source] + [offset]
@@ -57,7 +59,7 @@ int read(
 	}
 }
 
-int write(
+static int cpu_write(
 	struct pcb_t *proc,	// Process executing the instruction
 	BYTE data,		// Data to be wrttien into memory
 	uint32_t destination, // Index of destination register
@@ -69,6 +71,9 @@ int write(
 
 int run(struct pcb_t *proc)
 {
+	if (dma_check_and_clear_irq())
+		printf("[CPU PID %u] Handled DMA completion\n", proc->pid);
+
 	/* Check if Program Counter point to the proper instruction */
 	if (proc->pc >= proc->code->size)
 	{
@@ -124,14 +129,14 @@ switch (ins.opcode)
                 proc->regs[ins.arg_2] = value;
         }
 #else
-		stat = read(proc, ins.arg_0, ins.arg_1, ins.arg_2);
+	stat = cpu_read(proc, ins.arg_0, ins.arg_1, ins.arg_2);
 #endif
 		break;
 	case WRITE:
 #ifdef MM_PAGING
 		stat = libwrite(proc, ins.arg_0, ins.arg_1, ins.arg_2);
 #else
-		stat = write(proc, ins.arg_0, ins.arg_1, ins.arg_2);
+	stat = cpu_write(proc, ins.arg_0, ins.arg_1, ins.arg_2);
 #endif
 		break;
 	case SYSCALL:

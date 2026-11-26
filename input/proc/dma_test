@@ -1,0 +1,6 @@
+1 5
+alloc 64 0
+alloc 64 1
+write 99 0 0
+dma_memcpy 0 1 0 4
+calc

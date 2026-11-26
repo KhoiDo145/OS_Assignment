@@ -12,7 +12,9 @@
 #include "os-mm.h"
 #include "syscall.h"
 #include "libmem.h"
-#include "queue.h"
+#include "sched.h"
+#include "dma.h"
+#include <pthread.h>
 #include <stdlib.h>
 
 #ifdef MM64
@@ -23,26 +25,73 @@
 
 //typedef char BYTE;
 
+/* Also held by allocation and the paged read/write paths in libmem.c. */
+extern pthread_mutex_t mmvm_lock;
+
+int swap_out_user_page(struct pcb_t *process, addr_t pgn)
+{
+   if (process == NULL || process->mm == NULL || process->krnl == NULL ||
+       pgn >= MM_USER_LIMIT / MM_PAGE_SIZE)
+      return -1;
+
+   struct mm_struct *mm = process->mm;
+   addr_t entry = pte_get_entry(mm, pgn, process);
+   if (!PAGING_PAGE_PRESENT(entry) || (entry & PAGING_PTE_SWAPPED_MASK))
+      return -1;
+
+   struct krnl_t *krnl = process->krnl;
+   struct memphy_struct *ram = krnl->mram;
+   struct memphy_struct *swap = krnl->active_mswp;
+   if (ram == NULL || swap == NULL || ram == swap ||
+       krnl->active_mswp_id >= PAGING_MAX_MMSWP || swap->free_fp_list == NULL)
+      return -1;
+
+   addr_t vicfpn = PAGING_PTE_FPN(entry);
+   if (dma_range_busy((uint64_t)vicfpn * MM_PAGE_SIZE, MM_PAGE_SIZE))
+      return -1;
+   for (struct framephy_struct *frame = ram->free_fp_list; frame != NULL;
+        frame = frame->fp_next) {
+      if (frame->fpn == vicfpn)
+         return -1;
+   }
+
+   struct framephy_struct *slot = swap->free_fp_list;
+   if (__mm_swap_page(process, vicfpn, slot->fpn) != 0 ||
+       pte_set_swap(process, pgn, krnl->active_mswp_id, slot->fpn) != 0)
+      return -1;
+
+   /* Reuse the swap slot's free-list node for the released RAM frame. */
+   swap->free_fp_list = slot->fp_next;
+   slot->fpn = vicfpn;
+   slot->owner = NULL;
+   slot->fp_next = ram->free_fp_list;
+   ram->free_fp_list = slot;
+
+   struct pgn_t **link = &mm->fifo_pgn;
+   while (*link != NULL && (*link)->pgn != pgn)
+      link = &(*link)->pg_next;
+   if (*link != NULL) {
+      struct pgn_t *page = *link;
+      *link = page->pg_next;
+      free(page);
+   }
+   return 0;
+}
+
 int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
 {
-   int memop = regs->a1;
-   BYTE value;
    /* 
     * TODO THIS DUMMY CREATE EMPTY PROC TO AVOID COMPILER NOTIFY 
     *      need to be eliminated
 	*/
    /* Resolve PID inside the kernel. The scheduler owns this running list. */
-   if (krnl == NULL || regs == NULL || krnl->running_list == NULL ||
-       krnl->running_list->size < 0 || krnl->running_list->size > MAX_QUEUE_SIZE)
+   if (krnl == NULL || regs == NULL)
       return -1;
-   struct pcb_t *process = NULL;
-   for (int i = 0; i < krnl->running_list->size; i++) {
-      struct pcb_t *it = krnl->running_list->proc[i];
-      if (it != NULL && it->pid == pid && it->krnl == krnl) {
-         process = it;
-         break;
-      }
-   }
+
+   int memop = regs->a1;
+   BYTE value;
+
+   struct pcb_t *process = find_running_proc(krnl, pid);
    if (process == NULL || process->mm == NULL)
       return -1;
    if (regs->a1 == SYSMEM_INC_OP) {
@@ -50,8 +99,16 @@ int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
          return -1;
       return inc_vma_limit(process, 0, regs->a3);
    }
+
+   if (memop == SYSMEM_SWP_OP) {
+      pthread_mutex_lock(&mmvm_lock);
+      int status = swap_out_user_page(process, regs->a2);
+      pthread_mutex_unlock(&mmvm_lock);
+      return status;
+   }
+
    if (regs->a1 != SYSMEM_IO_READ && regs->a1 != SYSMEM_IO_WRITE)
-      return -1; /* Swap and raw mapping are outside this basic milestone. */
+      return -1;
    if (krnl->mram == NULL || krnl->mram->storage == NULL ||
        krnl->mram->maxsz <= 0 || regs->a2 >= (addr_t)krnl->mram->maxsz)
       return -1;
@@ -79,7 +136,7 @@ int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
          }
       }
    }
-   if (!permitted)
+   if (!permitted || dma_range_busy(physical, 1))
       return -1;
    if (regs->a1 == SYSMEM_IO_WRITE)
       return MEMPHY_write(krnl->mram, physical, (BYTE)(unsigned char)regs->a3);

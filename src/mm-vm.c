@@ -37,8 +37,11 @@ struct vm_area_struct *get_vma_by_num(struct mm_struct *mm, int vmaid)
 
 int __mm_swap_page(struct pcb_t *caller, addr_t vicfpn , addr_t swpfpn)
 {
-    __swap_cp_page(caller->krnl->mram, vicfpn, caller->krnl->active_mswp, swpfpn);
-    return 0;
+  if (caller == NULL || caller->krnl == NULL) {
+    return -1;
+  }
+
+  return __swap_cp_page(caller->krnl->mram, vicfpn, caller->krnl->active_mswp, swpfpn);
 }
 
 /*get_vm_area_node - get vm area for a number of pages
@@ -64,21 +67,6 @@ struct vm_rg_struct *get_vm_area_node_at_brk(struct pcb_t *caller, int vmaid, ad
   // struct vm_area_struct *cur_vma=....
 
   /* END TODO */
-
-  /* Return a proposed interval; actual mapping is done by inc_vma_limit. */
-  newrg = NULL;
-  if (caller == NULL || caller->mm == NULL || vmaid != 0 || alignedsz == 0)
-    return NULL;
-  struct vm_area_struct *area = get_vma_by_num(caller->mm, vmaid);
-  if (area == NULL || area->sbrk >= MM_USER_LIMIT ||
-      alignedsz > MM_USER_LIMIT - area->sbrk)
-    return NULL;
-  newrg = calloc(1, sizeof(*newrg));
-  if (newrg == NULL)
-    return NULL;
-  newrg->vmaid = vmaid;
-  newrg->rg_start = area->sbrk;
-  newrg->rg_end = area->sbrk + alignedsz;
 
   return newrg;
 }

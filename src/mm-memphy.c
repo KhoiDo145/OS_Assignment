@@ -47,15 +47,15 @@ int MEMPHY_mv_csr(struct memphy_struct *mp, addr_t offset)
  */
 int MEMPHY_seq_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
 {
-   if (mp == NULL || value == NULL || mp->storage == NULL ||
+   if (mp == NULL || mp->storage == NULL || value == NULL ||
        mp->maxsz <= 0 || addr >= (addr_t)mp->maxsz)
       return -1;
 
    if (mp->rdmflg)
       return -1; /* Not compatible mode for sequential read */
 
-   MEMPHY_mv_csr(mp, addr);
-   *value = (BYTE)mp->storage[addr];
+   if (MEMPHY_mv_csr(mp, addr)) return -1;
+   *value = (BYTE)mp->storage[mp->cursor];
 
    return 0;
 }
@@ -89,15 +89,15 @@ int MEMPHY_read(struct memphy_struct *mp, addr_t addr, BYTE *value)
 int MEMPHY_seq_write(struct memphy_struct *mp, addr_t addr, BYTE value)
 {
 
-   if (mp == NULL || mp->storage == NULL || mp->maxsz <= 0 ||
-       addr >= (addr_t)mp->maxsz)
+   if (mp == NULL || mp->storage == NULL ||
+       mp->maxsz <= 0 || addr >= (addr_t)mp->maxsz)
       return -1;
 
    if (mp->rdmflg)
       return -1; /* Not compatible mode for sequential read */
 
-   MEMPHY_mv_csr(mp, addr);
-   mp->storage[addr] = value;
+   if (MEMPHY_mv_csr(mp, addr)) return -1;
+   mp->storage[mp->cursor] = value;
 
    return 0;
 }
@@ -162,7 +162,7 @@ int MEMPHY_get_freefp(struct memphy_struct *mp, addr_t *retfpn)
    /* 
     * TODO manage free frame list
     */
-   if (retfpn == NULL)
+   if (retfpn == NULL) //check
       return -1;
    *retfpn = fp->fpn;
    mp->free_fp_list = fp->fp_next;
@@ -185,7 +185,14 @@ int MEMPHY_dump(struct memphy_struct *mp)
    * TODO dump memphy contnt mp->storage
    *     for tracing the memory content
    */
+   if (mp == NULL || mp->storage == NULL || mp->maxsz <= 0)
+      return -1;
 
+   for (int i = 0; i < mp->maxsz; ++i) {
+      printf("Address %u: value %u\n",
+            (unsigned int)i,
+            (unsigned int)(unsigned char)mp->storage[i]);
+   }
    return 0;
 }
 

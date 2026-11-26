@@ -23,13 +23,15 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #include "sysbus.h"
 #include "dpi_rtl.h"
+#include "dma.h"
 
 static int time_slot;
 static int num_cpus;
-static int done = 0;
+static atomic_int done = 0;
 static struct krnl_t os;
 
 #ifdef MM_PAGING
@@ -73,14 +75,11 @@ static void * cpu_routine(void * args) {
 			/* No process is running, the we load new process from
 		 	* ready queue */
 			proc = get_proc();
-			if (proc == NULL) {
-                           next_slot(timer_id);
-                           continue; /* First load failed. skip dummy load */
-                        }
 		}else if (proc->pc == proc->code->size) {
 			/* The porcess has finish it job */
 			printf("\tCPU %d: Processed %2d has finished\n",
 				id ,proc->pid);
+			remove_running_proc(proc);
 			free(proc);
 			proc = get_proc();
 			time_left = 0;
@@ -93,6 +92,9 @@ static void * cpu_routine(void * args) {
 		}
 		
 		/* Recheck process status after loading new process */
+		/* Recheck the queue after observing the loader's last enqueue. */
+		if (proc == NULL && done)
+			proc = get_proc();
 		if (proc == NULL && done) {
 			/* No process to run, exit */
 			printf("\tCPU %d stopped\n", id);
@@ -118,21 +120,96 @@ static void * cpu_routine(void * args) {
 }
 
 
-static void * co_processor(void *arg) {
-    (void)arg;
-    /* TODO: Initialize the internal Verilator RTL simulation.
-	 *       This is necessary to ensure that the RTL simulation is ready for DPI calls.
-      */
-    if (rtl_dma_init_simulation() != 0) {
-        printf("Cannot initialize RTL simulation\n");
-        return (void*)1;
+struct dma_request {
+    uint64_t src_pa, dst_pa, length;
+    struct dma_request *next;
+};
+
+static struct dma_request *dma_head, *dma_tail, *dma_active;
+static pthread_mutex_t dma_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t dma_cond = PTHREAD_COND_INITIALIZER;
+static bool dma_initialized, dma_accepting;
+
+static bool dma_overlaps(uint64_t start, uint64_t length,
+                         uint64_t buffer, uint64_t buffer_length)
+{
+    if (length == 0 || buffer_length == 0)
+        return false;
+    return start <= buffer ? buffer - start < length : start - buffer < buffer_length;
+}
+
+static bool request_uses_range(const struct dma_request *req, uint64_t start, uint64_t length)
+{
+    return req != NULL &&
+           (dma_overlaps(start, length, req->src_pa, req->length) ||
+            dma_overlaps(start, length, req->dst_pa, req->length));
+}
+
+int dma_range_busy(uint64_t start, uint64_t length)
+{
+    pthread_mutex_lock(&dma_lock);
+    bool busy = request_uses_range(dma_active, start, length);
+    for (const struct dma_request *req = dma_head; !busy && req != NULL; req = req->next)
+        busy = request_uses_range(req, start, length);
+    pthread_mutex_unlock(&dma_lock);
+    return busy;
+}
+
+int dma_enqueue_request(uint64_t src_pa, uint64_t dst_pa, uint64_t length)
+{
+    struct dma_request *req = malloc(sizeof(*req));
+    if (req == NULL)
+        return -1;
+    *req = (struct dma_request){.src_pa = src_pa, .dst_pa = dst_pa, .length = length};
+
+    pthread_mutex_lock(&dma_lock);
+    if (!dma_accepting) {
+        pthread_mutex_unlock(&dma_lock);
+        free(req);
+        return -1;
     }
-	
-	/* TODO: This asynchronous implementation of DMA
-     *        DMA completion callback is not yet implemented in this testbench
-     */
-    // Install callback handler
-    //dma_done_callback();  // Call the callback to signal DMA completion
+    if (dma_tail != NULL)
+        dma_tail->next = req;
+    else
+        dma_head = req;
+    dma_tail = req;
+    pthread_cond_signal(&dma_cond);
+    pthread_mutex_unlock(&dma_lock);
+    return 0;
+}
+
+static void *co_processor(void *arg)
+{
+    (void)arg;
+    int status = rtl_dma_init_simulation();
+    pthread_mutex_lock(&dma_lock);
+    dma_initialized = true;
+    dma_accepting = status == 0;
+    pthread_cond_broadcast(&dma_cond);
+
+    while (dma_accepting || dma_head != NULL) {
+        while (dma_head == NULL && dma_accepting)
+            pthread_cond_wait(&dma_cond, &dma_lock);
+        if (dma_head == NULL)
+            break;
+
+        struct dma_request *req = dma_head;
+        dma_head = req->next;
+        if (dma_head == NULL)
+            dma_tail = NULL;
+        dma_active = req;
+        pthread_mutex_unlock(&dma_lock);
+
+        if (do_dma(NULL, req->src_pa, req->dst_pa, req->length) != 0)
+            fprintf(stderr, "DMA transfer failed\n");
+
+        pthread_mutex_lock(&dma_lock);
+        dma_active = NULL;
+        free(req);
+    }
+    pthread_mutex_unlock(&dma_lock);
+    if (status == 0)
+        rtl_dma_cleanup_simulation();
     return NULL;
 }
 
@@ -258,7 +335,7 @@ int main(int argc, char * argv[]) {
 	read_config(path);
 
 	pthread_t * cpu = (pthread_t*)malloc(num_cpus * sizeof(pthread_t));
-	pthread_t * dma = (pthread_t*)malloc(sizeof(pthread_t));
+	pthread_t dma;
 	struct cpu_args * args =
 		(struct cpu_args*)malloc(sizeof(struct cpu_args) * num_cpus);
 	pthread_t ld;
@@ -280,7 +357,11 @@ int main(int argc, char * argv[]) {
 	struct memphy_struct mswp[PAGING_MAX_MMSWP];
 
 	/* Create MEM RAM */
-	init_memphy(&mram, memramsz, rdmflag);
+	if (init_memphy(&mram, memramsz, rdmflag) != 0 ||
+	    memory_bank_attach(mram.storage, (size_t)mram.maxsz) == MEMORY_BANK_INVALID) {
+		fprintf(stderr, "Cannot initialize RAM for DMA\n");
+		return 1;
+	}
 
         /* Create all MEM SWAP */ 
 	int sit;
@@ -301,6 +382,13 @@ int main(int argc, char * argv[]) {
 
 	/* Init scheduler */
 	init_scheduler();
+	int dma_started = pthread_create(&dma, NULL, co_processor, NULL) == 0;
+	if (dma_started) {
+		pthread_mutex_lock(&dma_lock);
+		while (!dma_initialized)
+			pthread_cond_wait(&dma_cond, &dma_lock);
+		pthread_mutex_unlock(&dma_lock);
+	}
 
 	/* Run CPU and loader */
 #ifdef MM_PAGING
@@ -313,14 +401,19 @@ int main(int argc, char * argv[]) {
 			cpu_routine, (void*)&args[i]);
 	}
 
-	/* Run co-processor */
-	pthread_create(dma, NULL, co_processor, NULL);
-
 	/* Wait for CPU and loader finishing */
 	for (i = 0; i < num_cpus; i++) {
 		pthread_join(cpu[i], NULL);
 	}
 	pthread_join(ld, NULL);
+	if (dma_started) {
+		pthread_mutex_lock(&dma_lock);
+		dma_accepting = false;
+		pthread_cond_broadcast(&dma_cond);
+		pthread_mutex_unlock(&dma_lock);
+		pthread_join(dma, NULL);
+	}
+	memory_bank_cleanup();
 
 	/* Stop timer */
 	stop_timer();

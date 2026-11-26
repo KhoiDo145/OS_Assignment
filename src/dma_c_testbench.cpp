@@ -6,34 +6,28 @@
  * personal permission to use and modify the Licensed Source Code
  * for the sole purpose of studying while attending the course CO2018.
  *
- * DMA C Testbench 
+ * DMA testbench and runtime adapter
  */
 
-/**
- * Build modes:
- *   DMA_MAIN=1 - Build as standalone executable with main()
- *   DMA_MAIN=0 - Build as library module with do_dma()
- */
-   
 #ifndef DMA_MAIN
 #define DMA_MAIN 0
 #endif
 
 #include "sysbus.h"
 #include "dpi_rtl.h"
+#include "dma.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <cstdbool>
-#include <thread>
-#include <atomic>
 
-// Generated DPI functions from RTL
+#ifndef DMA_SW_PROTOTYPE
 #include <verilated.h>
 #include <verilated_vcd_c.h>
 #include "Vdma_top.h"
-#include "Vdma_top__Dpi.h"  
+#include "Vdma_top__Dpi.h"
+#endif
 
 #if DMA_MAIN == 1
 extern "C" {
@@ -42,175 +36,80 @@ extern "C" {
 }
 #endif
 
-// RTL Direct Test - Drive Verilator RTL directly
-extern "C" int dpi_rtl_dma_copy(uint64_t src_offset, uint64_t dst_offset, uint64_t length);
-extern "C" int dpi_rtl_dma_is_available(void);
+static void print_mem_preview(const char *label, const void *ptr, uint64_t length) {
+    if (!ptr) { printf("  %s = NULL\n", label); return; }
+    const uint8_t *buf = (const uint8_t *)ptr;
+    uint64_t n = (length < 8) ? length : 8;
+    printf("  %s[0..%llu] =", label, (unsigned long long)(n > 0 ? n - 1 : 0));
+    for (uint64_t i = 0; i < n; i++) printf(" 0x%02x", buf[i]);
+    printf("\n");
+}
 
-/*
- * dpi_dma_copy - perform DMA copy via DPI
- * src_offset: source memory offset
- * dst_offset: destination memory offset
- * length: number of bytes to copy
- */
 int dpi_dma_copy(struct pcb_t *caller, uint64_t src_offset, uint64_t dst_offset, uint64_t length) {
-    void *src = NULL;
-    void *dst = NULL;
-    //struct krnl_t *krnl = caller->krnl;
+    (void)caller;
+    uint64_t size = memory_bank_get_size();
+    if (!memory_bank_is_available() || length == 0 ||
+        src_offset > size || dst_offset > size ||
+        length > size - src_offset || length > size - dst_offset)
+        return -1;
+#ifndef DMA_SW_PROTOTYPE
+    if ((src_offset | dst_offset | length) % 4 != 0 ||
+        (src_offset < dst_offset + length && dst_offset < src_offset + length))
+        return -1;
+#endif
+    void *src = memory_bank_get_ptr(src_offset);
+    void *dst = memory_bank_get_ptr(dst_offset);
+    if (!src || !dst) return -1;
 
-    if (memory_bank_is_available()) {
-        printf("dma_testbench modeo with dpi_dma_copy from memory bank\n");
-        src = memory_bank_get_ptr(src_offset);
-        dst = memory_bank_get_ptr(dst_offset);
-    } else {
-        /*
-         * TODO: map system OS memory address
-         */
-        //printf("dma_testbench modeo with OS memory address\n");
-        //src =  krnl->...
-        //dst =  krnl->...
-    }
+#if DMA_MAIN == 1
+    uint8_t *psrc = (uint8_t *)src;
+    uint64_t pat = (length <= 255) ? length : 255;
+    for (uint64_t i = 0; i < length; i++) psrc[i] = (uint8_t)((i % pat) + 1);
+#endif
 
-    printf("dpi_dma_copy: src=%llu, dst=%llu, len=%llu\n", 
-		    (unsigned long long) src_offset, 
-		    (unsigned long long) dst_offset,
-		    (unsigned long long) length);
+    printf("\t[DMA] Transfer start: src_pa=0x%llx, dst_pa=0x%llx, len=%llu\n",
+           (unsigned long long)src_offset, (unsigned long long)dst_offset, (unsigned long long)length);
+    print_mem_preview("Before src", src, length);
+    print_mem_preview("Before dst", dst, length);
 
-    uint8_t* psrc = (uint8_t*)src;
-    uint64_t pattern_length = (length <= 255) ? length : 255;
-    
-    for (uint64_t i = 0; i < length; i++) {
-        // Pattern cycles through 0x01 to min(length, 255)
-        psrc[i] = (uint8_t)((i % pattern_length) + 1);
-    }
+    int result = -1;
+#ifdef DMA_SW_PROTOTYPE
+    result = _dma_copy(0, src_offset, dst_offset, length);
+#else
+    if (!dpi_rtl_dma_is_available()) return -1;
+    result = dpi_rtl_dma_copy(src_offset, dst_offset, length);
+#endif
 
-    printf("Before copy:\n");
-    printf("  src[0] = 0x%02x, src[1] = 0x%02x\n"
-           "  src[2] = 0x%02x, src[3] = 0x%02x\n"
-           "  src[4] = 0x%02x, src[5] = 0x%02x\n"
-           "  src[6] = 0x%02x, src[7] = 0x%02x\n",
-           ((uint8_t*)src)[0], ((uint8_t*)src)[1],
-           ((uint8_t*)src)[2], ((uint8_t*)src)[3],
-           ((uint8_t*)src)[4], ((uint8_t*)src)[5],
-           ((uint8_t*)src)[6], ((uint8_t*)src)[7]);
-    printf("  dst[0] = 0x%02x, dst[1] = 0x%02x\n"
-           "  dst[2] = 0x%02x, dst[3] = 0x%02x\n"
-           "  dst[4] = 0x%02x, dst[5] = 0x%02x\n"
-           "  dst[6] = 0x%02x, dst[7] = 0x%02x\n",
-           ((uint8_t*)dst)[0], ((uint8_t*)dst)[1],
-           ((uint8_t*)dst)[2], ((uint8_t*)dst)[3],
-           ((uint8_t*)dst)[4], ((uint8_t*)dst)[5],
-           ((uint8_t*)dst)[6], ((uint8_t*)dst)[7]);
-
-    printf("\nCalling RTL DMA...\n");
-    
-    // Call the RTL DMA function directly with provided parameters
-    int result = dpi_rtl_dma_copy(src_offset, dst_offset, length);
-    
-    printf("\nAfter copy:\n");
-    printf("  src[0] = 0x%02x, src[1] = 0x%02x\n"
-           "  src[2] = 0x%02x, src[3] = 0x%02x\n"
-           "  src[4] = 0x%02x, src[5] = 0x%02x\n"
-           "  src[6] = 0x%02x, src[7] = 0x%02x\n",
-           ((uint8_t*)src)[0], ((uint8_t*)src)[1],
-           ((uint8_t*)src)[2], ((uint8_t*)src)[3],
-           ((uint8_t*)src)[4], ((uint8_t*)src)[5],
-           ((uint8_t*)src)[6], ((uint8_t*)src)[7]);
-    printf("  dst[0] = 0x%02x, dst[1] = 0x%02x\n"
-           "  dst[2] = 0x%02x, dst[3] = 0x%02x\n"
-           "  dst[4] = 0x%02x, dst[5] = 0x%02x\n"
-           "  dst[6] = 0x%02x, dst[7] = 0x%02x\n",
-           ((uint8_t*)dst)[0], ((uint8_t*)dst)[1],
-           ((uint8_t*)dst)[2], ((uint8_t*)dst)[3],
-           ((uint8_t*)dst)[4], ((uint8_t*)dst)[5],
-           ((uint8_t*)dst)[6], ((uint8_t*)dst)[7]);
-    
+    print_mem_preview("After  src", src, length);
+    print_mem_preview("After  dst", dst, length);
+    fflush(stdout);
     return result;
 }
 
-/*
- * do_dma - perform DMA function
- * source: source memory
- * destination: destination memory
- * length: number of bytes to copy
- */
-extern "C" int do_dma(struct pcb_t *caller,uint64_t source, uint64_t destination, uint64_t length) {
-    
-    int test_errors = 0;
-
-    /* Perform DMA copy using DPI with provided caller and parameters */
-    test_errors += dpi_dma_copy(caller, source, destination, length);
-
-    /*
-     * TODO: This asynchronous implementation of DMA
-     *        DMA completion callback is not yet implemented in this testbench
-     */
-    // Install callback handler
-    //dma_done_callback();  // Call the callback to signal DMA completion
-
-    return test_errors;
+extern "C" int do_dma(struct pcb_t *caller, uint64_t source, uint64_t destination, uint64_t length) {
+    return dpi_dma_copy(caller, source, destination, length);
 }
 
 #if DMA_MAIN == 1
-/* main function for independent standalone dma_testbench build
- * [Usage]: ./dma_testbench [source_offset] [destination_offset] [length]
- * source: source memory offset
- * destination: destination memory offset
- * length: number of bytes to copy
- */
-int main(int argc, char** argv) {
-    // Default test parameters
-    uint64_t source = 0x1000;
-    uint64_t destination = 0x2000;
-    uint64_t length = 512;
-
-    /*
-     *  Only accept command line arguments if provided
-     *  [Usage]: ./dma_testbench [source_offset] [destination_offset] [length]
-     */
+int main(int argc, char **argv) {
+    uint64_t source = 0x1000, destination = 0x2000, length = 512;
     if (argc >= 4) {
         source = strtoull(argv[1], NULL, 0);
         destination = strtoull(argv[2], NULL, 0);
         length = strtoull(argv[3], NULL, 0);
     }
-    
-    printf("Running dma_testbench source=0x%llx, destination=0x%llx, length=%llu\n",
-           (unsigned long long)source, (unsigned long long)destination, (unsigned long long)length);
-
-    /*
-     * Initialize the system memory bank
-     * This is necessary to independent standalone dma_testbench build .
-     */
-    memory_bank_init(1024 * 1024);
-
-    /* Initialize the internal Verilator RTL simulation
-     * This is necessary to ensure that the RTL simulation is ready for DPI calls.
-     */
-    if (rtl_dma_init_simulation() != 0) {
-        printf("Cannot initialize RTL simulation\n");
+    if (memory_bank_init(1024 * 1024) == MEMORY_BANK_INVALID)
         return 1;
-    }
-
-    /*
-    * Create process control block for the caller
-    * Properly initialize all required fields
-    */
-    struct pcb_t *caller = (struct pcb_t *)calloc(1, sizeof(struct pcb_t));
-    caller->krnl = (struct krnl_t *)calloc(1, sizeof(struct krnl_t));
-    caller->krnl->mm = (struct mm_struct *)calloc(1, sizeof(struct mm_struct));
-    caller->krnl->mram = (struct memphy_struct *)calloc(1, sizeof(struct memphy_struct));
-    caller->krnl->active_mswp = (struct memphy_struct *)calloc(1, sizeof(struct memphy_struct));
-    caller->mm = caller->krnl->mm;
-    caller->pid = 0;  // Set a default PID
-
-    int result = do_dma(caller, source, destination, length);
-
-    // Cleanup
-    free(caller->krnl->active_mswp);
-    free(caller->krnl->mram);
-    free(caller->krnl->mm);
-    free(caller->krnl);
-    free(caller);
-
+#ifndef DMA_SW_PROTOTYPE
+    if (rtl_dma_init_simulation() != 0) { memory_bank_cleanup(); return 1; }
+#endif
+    int result = do_dma(NULL, source, destination, length);
+    printf("Standalone DMA test finished (result=%d, irq_pending=%d, total_done=%u)\n",
+           result, dma_check_and_clear_irq(), dma_get_completed_count());
+#ifndef DMA_SW_PROTOTYPE
+    rtl_dma_cleanup_simulation();
+#endif
+    memory_bank_cleanup();
     return result;
 }
 #endif

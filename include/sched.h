@@ -23,6 +23,8 @@ struct pcb_t * get_proc(void);
 
 /* Put a process back to run queue */
 void put_proc(struct pcb_t * proc);
+void remove_running_proc(struct pcb_t *proc);
+struct pcb_t *find_running_proc(struct krnl_t *krnl, uint32_t pid);
 
 /* Add a new process to ready queue */
 void add_proc(struct pcb_t * proc);

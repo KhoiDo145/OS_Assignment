@@ -21,42 +21,52 @@ static int mm32_valid(struct mm_struct *mm, addr_t pgn)
     return mm != NULL && mm->pgd != NULL && pgn < PAGING_MAX_PGN;
 }
 
-int init_pte(addr_t *pte, int pre, addr_t fpn, int drt,
-             int swp, int swptyp, addr_t swpoff)
+int init_pte(addr_t *pte,
+             int pre,    // present
+             addr_t fpn,    // FPN
+             int drt,    // dirty
+             int swp,    // swap
+             int swptyp, // swap type
+             addr_t swpoff) // swap offset
 {
-    if (pte == NULL || (swp && (swptyp < 0 || swptyp >= PAGING_MAX_MMSWP ||
-        swpoff > (PAGING_PTE_SWPOFF_MASK >> PAGING_PTE_SWPOFF_LOBIT))) ||
-        (!swp && fpn > PAGING_PTE_FPN_MASK))
-        return -1;
-    *pte = 0;
-    if (swp)
-        *pte = PAGING_PTE_SWAPPED_MASK | (addr_t)swptyp |
-               (swpoff << PAGING_PTE_SWPOFF_LOBIT);
-    else if (pre)
-        *pte = PAGING_PTE_PRESENT_MASK | fpn;
-    if (drt)
-        *pte |= PAGING_PTE_DIRTY_MASK;
-    return 0;
+  if (pte == NULL || (pre != 0 && swp != 0))
+    return -1;
+
+  addr_t entry = 0;
+
+  if (swp != 0) {
+    if (swptyp < 0 || swptyp >= PAGING_MAX_MMSWP ||
+        swpoff > (PAGING_PTE_SWPOFF_MASK >> PAGING_PTE_SWPOFF_LOBIT))
+      return -1;
+
+    SETBIT(entry, PAGING_PTE_SWAPPED_MASK);
+    SETVAL(entry, swptyp, PAGING_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT);
+    SETVAL(entry, swpoff, PAGING_PTE_SWPOFF_MASK, PAGING_PTE_SWPOFF_LOBIT);
+  } else if (pre != 0) {
+    if (fpn > (PAGING_PTE_FPN_MASK >> PAGING_PTE_FPN_LOBIT))
+      return -1;
+
+    SETBIT(entry, PAGING_PTE_PRESENT_MASK);
+    SETVAL(entry, fpn, PAGING_PTE_FPN_MASK, PAGING_PTE_FPN_LOBIT);
+    if (drt != 0)
+      SETBIT(entry, PAGING_PTE_DIRTY_MASK);
+  }
+
+  *pte = entry;
+  return 0;
 }
 
 /* Compatibility signatures: flat paging only has a page index and offset. */
-int get_pd_from_address(addr_t addr, addr_t *pgd, addr_t *p4d,
-                        addr_t *pud, addr_t *pmd, addr_t *pt)
+int get_pd_from_address(addr_t addr, addr_t* pgd, addr_t* p4d, addr_t* pud, addr_t* pmd, addr_t* pt)
 {
-    if (pgd == NULL || p4d == NULL || pud == NULL || pmd == NULL || pt == NULL ||
-        addr >= (UINT32_C(1) << PAGING_CPU_BUS_WIDTH))
-        return -1;
-    *pgd = *p4d = *pud = *pmd = 0;
-    *pt = addr / PAGING_PAGESZ;
-    return 0;
+  printf("[ERROR] %s: This feature 32 bit mode is deprecated\n", __func__);
+  return 0;
 }
 
-int get_pd_from_pagenum(addr_t pgn, addr_t *pgd, addr_t *p4d,
-                        addr_t *pud, addr_t *pmd, addr_t *pt)
+int get_pd_from_pagenum(addr_t pgn, addr_t* pgd, addr_t* p4d, addr_t* pud, addr_t* pmd, addr_t* pt)
 {
-    if (pgn >= PAGING_MAX_PGN)
-        return -1;
-    return get_pd_from_address(pgn * PAGING_PAGESZ, pgd, p4d, pud, pmd, pt);
+  printf("[ERROR] %s: This feature 32 bit mode is deprecated\n", __func__);
+  return 0;
 }
 
 addr_t pte_get_entry(struct mm_struct *mm, addr_t pgn, struct pcb_t *caller)
@@ -86,53 +96,69 @@ int pte_set_fpn(struct mm_struct *mm, addr_t pgn, addr_t fpn,
 
 int pte_set_swap(struct pcb_t *caller, addr_t pgn, int swptyp, addr_t swpoff)
 {
-    addr_t entry;
-    if (caller == NULL || init_pte(&entry, 0, 0, 0, 1, swptyp, swpoff) != 0)
-        return -1;
-    return pte_set_entry(caller->mm, pgn, entry, caller);
+  if (caller == NULL || !mm32_valid(caller->mm, pgn) ||
+      swptyp < 0 || swptyp >= PAGING_MAX_MMSWP ||
+      swpoff > (PAGING_PTE_SWPOFF_MASK >> PAGING_PTE_SWPOFF_LOBIT))
+    return -1;
+
+  /* Rebuild the entry: the old RAM frame bits overlap the swap fields. */
+  addr_t entry = 0;
+  SETBIT(entry, PAGING_PTE_SWAPPED_MASK);
+  SETVAL(entry, swptyp, PAGING_PTE_SWPTYP_MASK, PAGING_PTE_SWPTYP_LOBIT);
+  SETVAL(entry, swpoff, PAGING_PTE_SWPOFF_MASK, PAGING_PTE_SWPOFF_LOBIT);
+
+  return pte_set_entry(caller->mm, pgn, entry, caller);
 }
 
-int vmap_pgd_memset(struct pcb_t *caller, addr_t addr, int pgnum)
+int vmap_pgd_memset(struct pcb_t *caller,           // process call
+                    addr_t addr,                       // start address which is aligned to pagesz
+                    int pgnum)                      // num of mapping page
 {
-    if (caller == NULL || caller->mm == NULL || pgnum < 0 ||
-        addr % PAGING_PAGESZ != 0 || addr / PAGING_PAGESZ >= PAGING_MAX_PGN ||
-        (addr_t)pgnum > PAGING_MAX_PGN - addr / PAGING_PAGESZ)
-        return -1;
-    addr_t first = addr / PAGING_PAGESZ;
-    for (int i = 0; i < pgnum; i++)
-        if (pte_get_entry(caller->mm, first + i, caller) != 0)
-            return -1; /* Do not silently erase a live mapping. */
-    for (int i = 0; i < pgnum; i++)
-        caller->mm->pgd[first + i] = 0;
-    return 0;
+  printf("[ERROR] %s: This feature 32 bit mode is deprecated\n", __func__);
+  return 0;
 }
 
 addr_t vmap_page_range(struct pcb_t *caller, addr_t addr, int pgnum,
                        struct framephy_struct *frames, struct vm_rg_struct *ret_rg)
 {
-    if (caller == NULL || caller->mm == NULL || ret_rg == NULL || pgnum <= 0 ||
+    if (caller == NULL || caller->mm == NULL || caller->mm->pgd == NULL ||
+        ret_rg == NULL || pgnum <= 0 ||
         addr % PAGING_PAGESZ != 0 || addr >= MM_USER_LIMIT ||
         (addr_t)pgnum > (MM_USER_LIMIT - addr) / PAGING_PAGESZ)
         return (addr_t)-1;
+    struct mm_struct *mm = caller->mm;
     addr_t first = addr / PAGING_PAGESZ;
     struct framephy_struct *frame = frames;
     for (int i = 0; i < pgnum; i++) {
         if (frame == NULL || frame->fpn > PAGING_PTE_FPN_MASK ||
-            pte_get_entry(caller->mm, first + i, caller) != 0)
+            pte_get_entry(mm, first + i, caller) != 0)
             return (addr_t)-1;
         frame = frame->fp_next;
     }
+    struct pgn_t *old_head = mm->fifo_pgn;
+    int mapped = 0;
     frame = frames;
     for (int i = 0; i < pgnum; i++, frame = frame->fp_next) {
-        if (pte_set_fpn(caller->mm, first + i, frame->fpn, caller) != 0) {
-            for (int j = 0; j < i; j++)
-                pte_set_entry(caller->mm, first + j, 0, caller);
-            return (addr_t)-1;
-        }
+        addr_t pgn = first + i;
+        if (pte_set_fpn(mm, pgn, frame->fpn, caller) != 0)
+            goto rollback;
+        ++mapped;
+        if (enlist_pgn_node(&mm->fifo_pgn, pgn) != 0)
+            goto rollback;
     }
     *ret_rg = (struct vm_rg_struct){.vmaid = 0, .rg_start = addr,
         .rg_end = addr + (addr_t)pgnum * PAGING_PAGESZ};
     return 0;
+
+rollback:
+    for (int i = 0; i < mapped; i++)
+        pte_set_entry(mm, first + i, 0, caller);
+    while (mm->fifo_pgn != old_head) {
+        struct pgn_t *page = mm->fifo_pgn;
+        mm->fifo_pgn = page->pg_next;
+        free(page);
+    }
+    return (addr_t)-1;
 }
 
 addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum,
@@ -162,41 +188,33 @@ addr_t alloc_pages_range(struct pcb_t *caller, int req_pgnum,
     return 0;
 }
 
-addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend,
-                  addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
+addr_t vm_map_ram(struct pcb_t *caller, addr_t astart, addr_t aend, addr_t mapstart, int incpgnum, struct vm_rg_struct *ret_rg)
 {
-    if (mapstart < astart || mapstart > aend || incpgnum <= 0 ||
-        (addr_t)incpgnum > (aend - mapstart) / PAGING_PAGESZ)
-        return (addr_t)-1;
-    struct framephy_struct *frames = NULL;
-    if (alloc_pages_range(caller, incpgnum, &frames) != 0)
-        return (addr_t)-1;
-    addr_t status = vmap_page_range(caller, mapstart, incpgnum, frames, ret_rg);
-    while (frames != NULL) {
-        struct framephy_struct *old = frames;
-        frames = old->fp_next;
-        if (status != 0)
-            MEMPHY_put_freefp(caller->krnl->mram, old->fpn);
-        free(old);
-    }
-    return status;
+  printf("[ERROR] %s: This feature 32 bit mode is deprecated\n", __func__);
+  return 0;
 }
 
-int __swap_cp_page(struct memphy_struct *src, addr_t srcfpn,
-                   struct memphy_struct *dst, addr_t dstfpn)
+int __swap_cp_page(struct memphy_struct *mpsrc, addr_t srcfpn,
+                   struct memphy_struct *mpdst, addr_t dstfpn)
 {
-    if (src == NULL || dst == NULL || src->maxsz < PAGING_PAGESZ ||
-        dst->maxsz < PAGING_PAGESZ ||
-        srcfpn >= (addr_t)src->maxsz / PAGING_PAGESZ ||
-        dstfpn >= (addr_t)dst->maxsz / PAGING_PAGESZ)
-        return -1;
-    for (addr_t off = 0; off < PAGING_PAGESZ; off++) {
-        BYTE byte;
-        if (MEMPHY_read(src, srcfpn * PAGING_PAGESZ + off, &byte) != 0 ||
-            MEMPHY_write(dst, dstfpn * PAGING_PAGESZ + off, byte) != 0)
-            return -1;
-    }
-    return 0;
+  if (mpsrc == NULL || mpdst == NULL ||
+      mpsrc->storage == NULL || mpdst->storage == NULL ||
+      mpsrc->maxsz <= 0 || mpdst->maxsz <= 0 ||
+      srcfpn >= mpsrc->maxsz / MM_PAGE_SIZE || dstfpn >= mpdst->maxsz / MM_PAGE_SIZE) {
+    return -1;
+  }
+
+  addr_t src = srcfpn * MM_PAGE_SIZE;
+  addr_t dst = dstfpn * MM_PAGE_SIZE;
+  BYTE value;
+
+  for (addr_t i = 0; i < MM_PAGE_SIZE; ++i) {
+    if (MEMPHY_read(mpsrc, src + i, &value) != 0)
+      return -1;
+    if (MEMPHY_write(mpdst, dst + i, value) != 0)
+      return -1;
+  }
+  return 0;
 }
 
 int init_mm(struct mm_struct *mm, struct pcb_t *caller)
@@ -221,70 +239,57 @@ int init_mm(struct mm_struct *mm, struct pcb_t *caller)
     return 0;
 }
 
-struct vm_rg_struct *init_vm_rg(addr_t start, addr_t end)
+struct vm_rg_struct *init_vm_rg(addr_t rg_start, addr_t rg_end)
 {
-    if (end < start)
-        return NULL;
-    struct vm_rg_struct *region = calloc(1, sizeof(*region));
-    if (region != NULL) {
-        region->rg_start = start;
-        region->rg_end = end;
-    }
-    return region;
+  printf("[ERROR] %s: This feature 32 bit mode is deprecated\n", __func__);
+  return 0;
 }
 
-int enlist_vm_rg_node(struct vm_rg_struct **list, struct vm_rg_struct *node)
+int enlist_vm_rg_node(struct vm_rg_struct **rglist, struct vm_rg_struct *rgnode)
 {
-    if (list == NULL || node == NULL)
-        return -1;
-    node->rg_next = *list;
-    *list = node;
-    return 0;
+  printf("[ERROR] %s: This feature 32 bit mode is deprecated\n", __func__);
+  return 0;
 }
 
-int enlist_pgn_node(struct pgn_t **list, addr_t pgn)
+int enlist_pgn_node(struct pgn_t **plist, addr_t pgn)
 {
-    if (list == NULL || pgn >= PAGING_MAX_PGN)
-        return -1;
-    for (struct pgn_t *it = *list; it != NULL; it = it->pg_next)
-        if (it->pgn == pgn)
-            return 0;
-    struct pgn_t *node = malloc(sizeof(*node));
-    if (node == NULL)
-        return -1;
-    node->pgn = pgn;
-    node->pg_next = *list;
-    *list = node;
-    return 0;
+  if (plist == NULL || pgn >= PAGING_MAX_PGN) {
+    return -1;
+  }
+
+  struct pgn_t *node = malloc(sizeof(struct pgn_t));
+  if (node == NULL)
+    return -1;
+
+  node->pgn = pgn;
+  node->pg_next = *plist;
+  *plist = node;
+
+  return 0;
 }
 
-int print_list_fp(struct framephy_struct *fp)
+int print_list_fp(struct framephy_struct *ifp)
 {
-    for (; fp != NULL; fp = fp->fp_next)
-        printf("frame=%" PRIu32 "\n", fp->fpn);
-    return 0;
+  printf("[ERROR] %s: This feature 32 bit mode is deprecated\n", __func__);
+  return 0;
 }
 
-int print_list_rg(struct vm_rg_struct *rg)
+int print_list_rg(struct vm_rg_struct *irg)
 {
-    for (; rg != NULL; rg = rg->rg_next)
-        printf("region=[%" PRIu32 ",%" PRIu32 ")\n", rg->rg_start, rg->rg_end);
-    return 0;
+  printf("[ERROR] %s: This feature 32 bit mode is deprecated\n", __func__);
+  return 0;
 }
 
-int print_list_vma(struct vm_area_struct *vma)
+int print_list_vma(struct vm_area_struct *ivma)
 {
-    for (; vma != NULL; vma = vma->vm_next)
-        printf("vma=%lu start=%" PRIu32 " sbrk=%" PRIu32 " end=%" PRIu32 "\n",
-               vma->vm_id, vma->vm_start, vma->sbrk, vma->vm_end);
-    return 0;
+  printf("[ERROR] %s: This feature 32 bit mode is deprecated\n", __func__);
+  return 0;
 }
 
-int print_list_pgn(struct pgn_t *pg)
+int print_list_pgn(struct pgn_t *ip)
 {
-    for (; pg != NULL; pg = pg->pg_next)
-        printf("page=%" PRIu32 "\n", pg->pgn);
-    return 0;
+  printf("[ERROR] %s: This feature 32 bit mode is deprecated\n", __func__);
+  return 0;
 }
 
 int print_pgtbl(struct pcb_t *caller, uint32_t start, uint32_t end)
