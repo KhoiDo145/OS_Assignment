@@ -30,24 +30,33 @@ Ubuntu Virtual Machine image for Intel-x86 and AARCH64 (required HCMUT.SSO syste
 ## License
 
 See [LICENSE](LICENSE) — educational use only for CO2018.
-## Paging 32-bit cơ bản
 
-Project hiện chọn nhánh 32-bit trong `include/os-cfg.h` (`MM64` tắt).
-Phần được giữ và đã kiểm tra: khởi tạo RAM/context, alloc/free region, tăng sbrk,
-cấp frame, bảng trang một cấp 256 byte, read/write, syscall memmap INC/IO theo PID
-và kết quả READ vào thanh ghi CPU.
+## Paging 32-bit và vùng nhớ kernel
 
-Paging 32-bit hỗ trợ swap out và nạp lại khi READ/WRITE. Khi RAM đầy, nó dùng
-FIFO của tiến trình và cần một slot swap trống. ALLOC khi hết frame, `kmalloc`
-và copy user/kernel vẫn đang làm.
+Nhánh mặc định dùng bảng trang một cấp, địa chỉ ảo 22 bit và trang 256 byte. Mỗi PID có bảng trang user riêng. Nửa dưới của không gian địa chỉ (2 MiB) dành cho user, nửa trên dành cho kernel và dùng chung một bảng trang. PTE có 13 bit số frame nên bản 32-bit sử dụng tối đa 2 MiB RAM. Khi input khai báo nhiều hơn, chương trình thông báo dung lượng thực dùng.
 
-Bản gộp dùng scheduler MLQ và worker DMA từ nhánh `D`. Sau `make os`, chạy
-`./os os_dma_test` hoặc `./os os_dma_real`. DMA nhận vùng user đang ở RAM với
-dải frame vật lý liên tục, địa chỉ và độ dài chia hết cho 4. READ/WRITE, FREE
-hoặc swap đụng buffer đang dùng sẽ trả lỗi trong khi request đang chờ hay chạy.
+### Bố trí vùng user theo kích thước
 
-Kiểm tra module trên source chính: PASS basic 32-bit paging (16669 checks).
-Số assertion bao gồm kiểm tra từng entry của bảng trang, không phải số kịch bản.
-Đã kiểm tra page/frame 0, ranh giới trang, byte 255, free/reuse, giới hạn vùng,
-quyền theo PID, hết RAM/rollback và CPU READ ở mốc paging cơ bản.
-Log kiểm tra local nằm trong `obj/paging-basic-check/` (được Git bỏ qua).
+| VMA | Kích thước yêu cầu | Khoảng địa chỉ ảo |
+| --- | --- | --- |
+| Small (0) | 1–256 byte | `[0x000000, 0x040000)` |
+| Medium (1) | 257–4096 byte | `[0x040000, 0x0C0000)` |
+| Large (2) | Trên 4096 byte | `[0x0C0000, 0x200000)` |
+
+`alloc size reg` chọn VMA theo kích thước, lưu địa chỉ đầu vào thanh ghi và lưu VMA của vùng trong bảng `symrgtbl`. Mỗi VMA có `sbrk`, giới hạn địa chỉ và danh sách vùng đã `free` riêng. `sbrk` tăng theo byte và bảng trang mở rộng theo trang. Một yêu cầu vượt giới hạn VMA đã chọn sẽ báo lỗi. Mỗi lần cấp phát tối đa 1,25 MiB theo dung lượng vùng Large, đồng thời chịu giới hạn RAM và swap.
+
+- `kmalloc size reg` cấp các frame RAM liên tiếp. Kernel quản lý ánh xạ, mỗi PID giữ riêng các ID vùng được cấp. `read/write` chỉ truy cập vùng user. `copy_from_user` và `copy_to_user` lấy từ đầu vùng nguồn và áp dụng offset vào vùng đích.
+- Thư viện gửi PID và tham số qua syscall `memmap` số 17. `MAP_OP` nhận địa chỉ user căn trang và số trang, yêu cầu cả dải nằm trong một VMA, cấp các trang mới có nội dung bằng 0 và bảo toàn những trang đã ánh xạ. Quyền đọc/ghi phụ thuộc vào vùng đã cấp cho PID.
+- Khi hết frame, FIFO toàn hệ thống chọn trang user vào RAM sớm nhất trong số các trang DMA đang không dùng. Các bank swap có dung lượng khác 0 được dùng theo thứ tự cấu hình. Khi RAM đầy, swap-in đổi nội dung frame nạn nhân với chính slot của trang cần đọc. Một vùng user có thể lớn hơn RAM nếu RAM và swap còn đủ chỗ.
+- DMA chạy trên worker riêng. Lệnh phụ thuộc vào buffer bận nhường CPU và được thử lại. Lỗi vĩnh viễn được in kèm PID và chỉ số lệnh (đếm từ 0). Khi PID kết thúc, hệ thống trả frame user, slot swap và vùng kernel sau khi DMA dùng xong.
+
+### Kiểm tra
+
+```sh
+make check-paging
+make os
+./os os_dma_real
+./os os_1_mlq_paging_small_1K
+```
+
+`check-paging` kiểm tra thư viện bộ nhớ và syscall với trạng thái DMA được điều khiển để kiểm tra FIFO và thu hồi frame. `os_dma_real` chạy DMA Verilator thật. Một số input mẫu dùng vùng chưa cấp hoặc offset ngoài vùng, chẳng hạn lệnh cuối của `input/proc/m0s`. Những lệnh này sẽ báo lỗi.

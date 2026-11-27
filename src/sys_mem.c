@@ -25,8 +25,68 @@
 
 //typedef char BYTE;
 
-/* Also held by allocation and the paged read/write paths in libmem.c. */
-extern pthread_mutex_t mmvm_lock;
+struct memphy_struct *swap_device(struct krnl_t *krnl, addr_t id)
+{
+   if (id >= PAGING_MAX_MMSWP)
+      return NULL;
+   if (krnl->mswp != NULL)
+      return krnl->mswp[id];
+   return id == krnl->active_mswp_id ? krnl->active_mswp : NULL;
+}
+
+/* The same resident node belongs to the process list and the kernel FIFO. */
+void track_resident(struct pcb_t *owner, struct pgn_t *node)
+{
+   struct krnl_t *krnl = owner->krnl;
+   node->owner = owner;
+   node->older = krnl->newest_page;
+   node->newer = NULL;
+   if (node->older != NULL)
+      node->older->newer = node;
+   else
+      krnl->oldest_page = node;
+   krnl->newest_page = node;
+}
+
+void remove_resident(struct pcb_t *owner, addr_t pgn)
+{
+   struct pgn_t **link = &owner->mm->fifo_pgn;
+   while (*link != NULL && (*link)->pgn != pgn)
+      link = &(*link)->pg_next;
+   if (*link == NULL)
+      return;
+   struct pgn_t *node = *link;
+   *link = node->pg_next;
+   if (node->owner != NULL) {
+      if (node->older != NULL) node->older->newer = node->newer;
+      else owner->krnl->oldest_page = node->newer;
+      if (node->newer != NULL) node->newer->older = node->older;
+      else owner->krnl->newest_page = node->older;
+   }
+   free(node);
+}
+
+int oldest_evictable(struct krnl_t *krnl, struct pgn_t **victim)
+{
+   for (struct pgn_t *n = krnl->oldest_page; n != NULL; n = n->newer) {
+      addr_t entry = pte_get_entry(n->owner->mm, n->pgn, n->owner);
+      if (!dma_range_busy((uint64_t)PAGING_PTE_FPN(entry) * MM_PAGE_SIZE, MM_PAGE_SIZE)) {
+         *victim = n;
+         return 0;
+      }
+   }
+   return krnl->oldest_page != NULL ? -EAGAIN : -1;
+}
+
+int free_swap_bank(struct krnl_t *krnl)
+{
+   for (int id = 0; id < PAGING_MAX_MMSWP; ++id) {
+      struct memphy_struct *swap = swap_device(krnl, id);
+      if (swap != NULL && swap->free_fp_list != NULL)
+         return id;
+   }
+   return -1;
+}
 
 int swap_out_user_page(struct pcb_t *process, addr_t pgn)
 {
@@ -41,14 +101,13 @@ int swap_out_user_page(struct pcb_t *process, addr_t pgn)
 
    struct krnl_t *krnl = process->krnl;
    struct memphy_struct *ram = krnl->mram;
-   struct memphy_struct *swap = krnl->active_mswp;
-   if (ram == NULL || swap == NULL || ram == swap ||
-       krnl->active_mswp_id >= PAGING_MAX_MMSWP || swap->free_fp_list == NULL)
+   int bank = free_swap_bank(krnl);
+   if (bank < 0 || ram == NULL)
       return -1;
-
+   struct memphy_struct *swap = swap_device(krnl, bank);
    addr_t vicfpn = PAGING_PTE_FPN(entry);
    if (dma_range_busy((uint64_t)vicfpn * MM_PAGE_SIZE, MM_PAGE_SIZE))
-      return -1;
+      return -EAGAIN;
    for (struct framephy_struct *frame = ram->free_fp_list; frame != NULL;
         frame = frame->fp_next) {
       if (frame->fpn == vicfpn)
@@ -56,8 +115,8 @@ int swap_out_user_page(struct pcb_t *process, addr_t pgn)
    }
 
    struct framephy_struct *slot = swap->free_fp_list;
-   if (__mm_swap_page(process, vicfpn, slot->fpn) != 0 ||
-       pte_set_swap(process, pgn, krnl->active_mswp_id, slot->fpn) != 0)
+   if (__swap_cp_page(ram, vicfpn, swap, slot->fpn) != 0 ||
+       pte_set_swap(process, pgn, bank, slot->fpn) != 0)
       return -1;
 
    /* Reuse the swap slot's free-list node for the released RAM frame. */
@@ -67,46 +126,14 @@ int swap_out_user_page(struct pcb_t *process, addr_t pgn)
    slot->fp_next = ram->free_fp_list;
    ram->free_fp_list = slot;
 
-   struct pgn_t **link = &mm->fifo_pgn;
-   while (*link != NULL && (*link)->pgn != pgn)
-      link = &(*link)->pg_next;
-   if (*link != NULL) {
-      struct pgn_t *page = *link;
-      *link = page->pg_next;
-      free(page);
-   }
+   remove_resident(process, pgn);
    return 0;
 }
 
-int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
+static int physical_io(struct pcb_t *process, struct sc_regs *regs)
 {
-   /* 
-    * TODO THIS DUMMY CREATE EMPTY PROC TO AVOID COMPILER NOTIFY 
-    *      need to be eliminated
-	*/
-   /* Resolve PID inside the kernel. The scheduler owns this running list. */
-   if (krnl == NULL || regs == NULL)
-      return -1;
-
-   int memop = regs->a1;
+   struct krnl_t *krnl = process->krnl;
    BYTE value;
-
-   struct pcb_t *process = find_running_proc(krnl, pid);
-   if (process == NULL || process->mm == NULL)
-      return -1;
-   if (regs->a1 == SYSMEM_INC_OP) {
-      if (regs->a2 != 0)
-         return -1;
-      return inc_vma_limit(process, 0, regs->a3);
-   }
-
-   if (memop == SYSMEM_SWP_OP) {
-      pthread_mutex_lock(&mmvm_lock);
-      int status = swap_out_user_page(process, regs->a2);
-      pthread_mutex_unlock(&mmvm_lock);
-      return status;
-   }
-
    if (regs->a1 != SYSMEM_IO_READ && regs->a1 != SYSMEM_IO_WRITE)
       return -1;
    if (krnl->mram == NULL || krnl->mram->storage == NULL ||
@@ -120,8 +147,7 @@ int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
    int permitted = 0;
    for (int r = 0; r < PAGING_MAX_SYMTBL_SZ && !permitted; r++) {
       struct vm_rg_struct *region = &process->mm->symrgtbl[r];
-      if (region->rg_start >= region->rg_end || region->vmaid != 0 ||
-          region->rg_end > MM_USER_LIMIT)
+      if (region->rg_start >= region->rg_end || region->rg_end > MM_USER_LIMIT)
          continue;
       addr_t first = region->rg_start / MM_PAGE_SIZE;
       addr_t last = (region->rg_end - 1) / MM_PAGE_SIZE;
@@ -136,53 +162,72 @@ int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs* regs)
          }
       }
    }
-   if (!permitted || dma_range_busy(physical, 1))
+   if (!permitted)
       return -1;
+   if (dma_range_busy(physical, 1))
+      return -EAGAIN;
    if (regs->a1 == SYSMEM_IO_WRITE)
       return MEMPHY_write(krnl->mram, physical, (BYTE)(unsigned char)regs->a3);
    int status = MEMPHY_read(krnl->mram, physical, &value);
    if (status == 0)
       regs->a3 = (unsigned char)value;
    return status;
+}
 
-   struct pcb_t *caller = malloc(sizeof(struct pcb_t));
-   caller->krnl = malloc(sizeof(struct krnl_t));
+int __sys_memmap(struct krnl_t *krnl, uint32_t pid, struct sc_regs *regs)
+{
+   /* TODO: resolve and validate the process inside kernel space. */
+   if (krnl == NULL || regs == NULL)
+      return -1;
+   struct pcb_t *process = find_running_proc(krnl, pid);
+   if (process == NULL || process->mm == NULL)
+      return -1;
 
-   /*
-    * @bksysnet: Please note in the dual spacing design
-    *            syscall implementations are in kernel space.
-    */
-
-   /* TODO: Traverse proclist to terminate the proc
-    *       stcmp to check the process match proc_name
-    */
-
-    /* TODO Maching and marking the process */
-    /* user process are not allowed to access directly pcb in kernel space of syscall */
-    //....
-
-   switch (memop) {
-   case SYSMEM_MAP_OP:
-            /* Reserved process case*/
-			vmap_pgd_memset(caller, regs->a2, regs->a3);
-            break;
-   case SYSMEM_INC_OP:
-            inc_vma_limit(caller, regs->a2, regs->a3);
-            break;
-   case SYSMEM_SWP_OP:
-            __mm_swap_page(caller, regs->a2, regs->a3);
-            break;
-   case SYSMEM_IO_READ:
-            MEMPHY_read(krnl->mram, regs->a2, &value);
-            regs->a3 = value;
-            break;
-   case SYSMEM_IO_WRITE:
-            MEMPHY_write(krnl->mram, regs->a2, regs->a3);
-            break;
-   default:
-            printf("Memop code: %d\n", memop);
-            break;
+   addr_t address;
+   BYTE byte;
+   int status;
+   switch (regs->a1) {
+   case SYSMEM_FREE_REGION:
+      return __free(process, VM_AREA_AUTO, regs->a2);
+   case SYSMEM_ALLOC_REGION:
+   case SYSMEM_KMALLOC:
+      if (regs->a3 >= sizeof(process->regs) / sizeof(process->regs[0]))
+         return -1;
+      if (regs->a1 == SYSMEM_KMALLOC)
+         status = (int)__kmalloc(process, 0, regs->a3, regs->a2, &address);
+      else
+         status = __alloc(process, VM_AREA_AUTO, regs->a3, regs->a2, &address);
+      if (status == 0)
+         regs->a2 = address;
+      return status;
+   case SYSMEM_READ_REGION:
+      status = __read(process, VM_AREA_AUTO, regs->a2, regs->a3, &byte);
+      if (status == 0)
+         regs->a3 = (unsigned char)byte;
+      return status;
+   case SYSMEM_WRITE_REGION:
+      return __write(process, VM_AREA_AUTO, regs->a2, regs->a3, (BYTE)regs->a4);
+   case SYSMEM_COPY_FROM_USER:
+   case SYSMEM_COPY_TO_USER:
+      return copy_between_spaces(process, regs->a2, regs->a3, regs->a4, regs->a5,
+                                 regs->a1 == SYSMEM_COPY_FROM_USER ? FROM_USER : TO_USER);
    }
-   
-   return 0;
+
+   /* Raw MAP/INC/SWP/IO and the region helpers use the same VM lock. */
+   pthread_mutex_lock(&mmvm_lock);
+   switch (regs->a1) {
+   case SYSMEM_MAP_OP:
+      status = regs->a3 <= INT32_MAX ? vmap_pgd_memset(process, regs->a2, regs->a3) : -1;
+      break;
+   case SYSMEM_INC_OP:
+      status = inc_vma_limit(process, regs->a2, regs->a3);
+      break;
+   case SYSMEM_SWP_OP:
+      status = swap_out_user_page(process, regs->a2);
+      break;
+   default:
+      status = physical_io(process, regs);
+   }
+   pthread_mutex_unlock(&mmvm_lock);
+   return status;
 }

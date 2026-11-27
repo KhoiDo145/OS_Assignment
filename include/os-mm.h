@@ -46,6 +46,8 @@ typedef ADDR_TYPE addr_t;
 
 struct pgn_t{
    addr_t pgn;
+   struct pcb_t *owner;
+   struct pgn_t *older, *newer; /* Global FIFO, protected by the VM lock. */
    struct pgn_t *pg_next; 
 };
 
@@ -68,6 +70,7 @@ struct vm_area_struct {
    unsigned long vm_id;
    addr_t vm_start;
    addr_t vm_end;
+   addr_t vm_max_end; /* Exclusive upper bound of the reserved address range. */
 
    addr_t sbrk;
 /*

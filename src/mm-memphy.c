@@ -238,4 +238,19 @@ int init_memphy(struct memphy_struct *mp, addr_t max_size, int randomflg)
    return 0;
 }
 
+void destroy_memphy(struct memphy_struct *mp)
+{
+   struct framephy_struct *lists[] = {mp->free_fp_list, mp->used_fp_list};
+   for (int i = 0; i < 2; ++i) {
+      struct framephy_struct *node = lists[i];
+      while (node != NULL) {
+         struct framephy_struct *next = node->fp_next;
+         free(node);
+         node = next;
+      }
+   }
+   free(mp->storage);
+   *mp = (struct memphy_struct){0};
+}
+
 // #endif

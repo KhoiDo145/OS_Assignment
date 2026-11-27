@@ -63,62 +63,104 @@ struct cpu_args {
 	int id;
 };
 
-static void * cpu_routine(void * args) {
-	struct timer_id_t * timer_id = ((struct cpu_args*)args)->timer_id;
-	int id = ((struct cpu_args*)args)->id;
+#if defined(MM_PAGING) && !defined(MM64)
+static void destroy_mm(struct mm_struct *mm)
+{
+    while (mm->mmap != NULL) {
+        struct vm_area_struct *area = mm->mmap;
+        mm->mmap = area->vm_next;
+        while (area->vm_freerg_list != NULL) {
+            struct vm_rg_struct *rg = area->vm_freerg_list;
+            area->vm_freerg_list = rg->rg_next;
+            free(rg);
+        }
+        free(area);
+    }
+    free(mm->pgd);
+    free(mm);
+}
+#endif
+
+static void * cpu_routine(void *args) {
+	struct cpu_args *cpu = args;
+	struct timer_id_t *timer_id = cpu->timer_id;
+	int id = cpu->id;
 	/* Check for new process in ready queue */
 	int time_left = 0;
-	struct pcb_t * proc = NULL;
+	struct pcb_t *proc = NULL;
 	while (1) {
-		/* Check the status of current process */
 		if (proc == NULL) {
-			/* No process is running, the we load new process from
-		 	* ready queue */
 			proc = get_proc();
-		}else if (proc->pc == proc->code->size) {
-			/* The porcess has finish it job */
-			printf("\tCPU %d: Processed %2d has finished\n",
-				id ,proc->pid);
+		} else if (proc->pc == proc->code->size) {
+#if defined(MM_PAGING) && !defined(MM64)
+			int rc = free_pcb_memph(proc);
+			if (rc == -EAGAIN) {
+				/* The DMA worker still owns a frame. Let another process run. */
+				put_proc(proc);
+				proc = NULL;
+				time_left = 0;
+				next_slot(timer_id);
+				continue;
+			}
+			if (rc != 0) {
+				fprintf(stderr, "Cannot release memory for PID %u\n", proc->pid);
+				exit(EXIT_FAILURE);
+			}
+#endif
+			/* A DMA request can raise its IRQ while memory cleanup runs. */
+			while (dma_check_and_clear_irq())
+				printf("[CPU PID %u] Handled DMA completion\n", proc->pid);
+			printf("\tCPU %d: Processed %2u has finished\n", id, proc->pid);
 			remove_running_proc(proc);
+#if defined(MM_PAGING) && !defined(MM64)
+			destroy_mm(proc->mm);
+#endif
+			free(proc->code->text);
+			free(proc->code);
+			free(proc->page_table);
 			free(proc);
 			proc = get_proc();
 			time_left = 0;
-		}else if (time_left == 0) {
-			/* The process has done its job in current time slot */
-			printf("\tCPU %d: Put process %2d to run queue\n",
-				id, proc->pid);
+		} else if (time_left == 0) {
+			printf("\tCPU %d: Put process %2u to run queue\n", id, proc->pid);
 			put_proc(proc);
 			proc = get_proc();
 		}
-		
-		/* Recheck process status after loading new process */
+
 		/* Recheck the queue after observing the loader's last enqueue. */
 		if (proc == NULL && done)
 			proc = get_proc();
 		if (proc == NULL && done) {
-			/* No process to run, exit */
 			printf("\tCPU %d stopped\n", id);
 			break;
-		}else if (proc == NULL) {
-			/* There may be new processes to run in
-			 * next time slots, just skip current slot */
+		} else if (proc == NULL) {
 			next_slot(timer_id);
 			continue;
-		}else if (time_left == 0) {
-			printf("\tCPU %d: Dispatched process %2d\n",
-				id, proc->pid);
+		} else if (time_left == 0) {
+			printf("\tCPU %d: Dispatched process %2u\n", id, proc->pid);
 			time_left = time_slot;
 		}
-		
+
 		/* Run current process */
-		run(proc);
-		time_left--;
+		if (proc->pc < proc->code->size) {
+			uint32_t pc = proc->pc;
+			int rc = run(proc);
+			if (rc == -EAGAIN) {
+				proc->pc = pc;
+				put_proc(proc);
+				proc = NULL;
+				time_left = 0;
+			} else {
+				if (rc != 0)
+					fprintf(stderr, "PID %u instruction %u failed (%d)\n", proc->pid, pc, rc);
+				time_left--;
+			}
+		}
 		next_slot(timer_id);
 	}
 	detach_event(timer_id);
 	pthread_exit(NULL);
 }
-
 
 struct dma_request {
     uint64_t src_pa, dst_pa, length;
@@ -230,16 +272,21 @@ static void * ld_routine(void * args) {
 	os.krnl_pud = NULL;
 	os.krnl_pmd = NULL;
 	os.krnl_pt = NULL;
-#else
-	os.krnl_pgd = (uint32_t*)malloc(PAGING_MAX_PGN * sizeof(uint32_t));
 #endif
 	i=0;
 	printf("ld_routine\n");
 	os.mram = mram;
 	os.mswp = mswp;
 	os.active_mswp = active_mswp;
+	os.active_mswp_id = ((struct mmpaging_ld_args *)args)->active_mswp_id;
 	os.mm = (struct mm_struct*)malloc(sizeof(struct mm_struct));
-	init_mm(os.mm, NULL);
+	if (os.mm == NULL || init_mm(os.mm, NULL) != 0) {
+		fprintf(stderr, "Cannot initialize kernel memory\n");
+		exit(EXIT_FAILURE);
+	}
+#ifndef MM64
+	os.krnl_pgd = os.mm->pgd;
+#endif
 	while (i < num_processes) {
 		struct pcb_t * proc = load(ld_processes.path[i]);
 		proc->krnl = &os;
@@ -252,7 +299,10 @@ static void * ld_routine(void * args) {
 	}
 #ifdef MM_PAGING
 	proc->mm = (struct mm_struct*)malloc(sizeof(struct mm_struct));
-	init_mm(proc->mm, proc);
+	if (proc->mm == NULL || init_mm(proc->mm, proc) != 0) {
+		fprintf(stderr, "Cannot initialize user memory for PID %u\n", proc->pid);
+		exit(EXIT_FAILURE);
+	}
 #endif
 		printf("\tLoaded a process at %s, PID: %d PRIO: %ld\n",
 			ld_processes.path[i], proc->pid, ld_processes.prio[i]);
@@ -263,6 +313,9 @@ static void * ld_routine(void * args) {
 	}
 	free(ld_processes.path);
 	free(ld_processes.start_time);
+#ifdef MLQ_SCHED
+	free(ld_processes.prio);
+#endif
 	done = 1;
 	detach_event(timer_id);
 	pthread_exit(NULL);
@@ -286,7 +339,7 @@ static void read_config(const char * path) {
 	 * for legacy info 
          *  [time slice] [N = Number of CPU] [M = Number of Processes to be run]
          */
-        memramsz  =  0x100000000;
+        memramsz = PAGING_MEMRAMSZ;
         memswpsz[0] = 0x1000000;
 	for(sit = 1; sit < PAGING_MAX_MMSWP; sit++)
 		memswpsz[sit] = 0;
@@ -295,9 +348,15 @@ static void read_config(const char * path) {
 	 * Format: (size=0 result non-used memswap, must have RAM and at least 1 SWAP)
 	 *        MEM_RAM_SZ MEM_SWP0_SZ MEM_SWP1_SZ MEM_SWP2_SZ MEM_SWP3_SZ
 	*/
-	fscanf(file, FORMAT_ARG "\n", &memramsz);
+	if (fscanf(file, "%lu", &memramsz) != 1) {
+		fprintf(stderr, "Missing RAM capacity\n");
+		exit(EXIT_FAILURE);
+	}
 	for(sit = 0; sit < PAGING_MAX_MMSWP; sit++)
-		fscanf(file, FORMAT_ARG, &(memswpsz[sit])); 
+		if (fscanf(file, "%lu", &memswpsz[sit]) != 1) {
+			fprintf(stderr, "Missing swap capacity for bank %d\n", sit);
+			exit(EXIT_FAILURE);
+		}
 
        fscanf(file, "\n"); /* Final character */
 #endif
@@ -320,6 +379,7 @@ static void read_config(const char * path) {
 #endif
 		strcat(ld_processes.path[i], proc);
 	}
+	fclose(file);
 }
 
 int main(int argc, char * argv[]) {
@@ -354,7 +414,15 @@ int main(int argc, char * argv[]) {
 	int rdmflag = 1; /* By default memphy is RANDOM ACCESS MEMORY */
 
 	struct memphy_struct mram;
-	struct memphy_struct mswp[PAGING_MAX_MMSWP];
+	struct memphy_struct mswp[PAGING_MAX_MMSWP] = {0};
+	struct memphy_struct *banks[PAGING_MAX_MMSWP] = {0};
+	int active_id = -1;
+#ifndef MM64
+	if (memramsz > PAGING_MEMRAMSZ) {
+		fprintf(stderr, "32-bit PTEs address %u bytes of RAM; using that capacity\n", PAGING_MEMRAMSZ);
+		memramsz = PAGING_MEMRAMSZ;
+	}
+#endif
 
 	/* Create MEM RAM */
 	if (init_memphy(&mram, memramsz, rdmflag) != 0 ||
@@ -365,17 +433,27 @@ int main(int argc, char * argv[]) {
 
         /* Create all MEM SWAP */ 
 	int sit;
-	for(sit = 0; sit < PAGING_MAX_MMSWP; sit++)
-	       init_memphy(&mswp[sit], memswpsz[sit], rdmflag);
+	for (sit = 0; sit < PAGING_MAX_MMSWP; ++sit) {
+		if (memswpsz[sit] == 0)
+			continue;
+		if (memswpsz[sit] > PAGING_MEMSWPSZ ||
+		    init_memphy(&mswp[sit], memswpsz[sit], rdmflag) != 0) {
+			fprintf(stderr, "Cannot initialize swap bank %d\n", sit);
+			return 1;
+		}
+		banks[sit] = &mswp[sit];
+		if (active_id < 0)
+			active_id = sit;
+	}
 
 	/* In Paging mode, it needs passing the system mem to each PCB through loader*/
 	struct mmpaging_ld_args *mm_ld_args = (struct mmpaging_ld_args*)malloc(sizeof(struct mmpaging_ld_args));
 
 	mm_ld_args->timer_id = ld_event;
 	mm_ld_args->mram = (struct memphy_struct *) &mram;
-	mm_ld_args->mswp = (struct memphy_struct**) &mswp;
-	mm_ld_args->active_mswp = (struct memphy_struct *) &mswp[0];
-        mm_ld_args->active_mswp_id = 0;
+	mm_ld_args->mswp = banks;
+	mm_ld_args->active_mswp = active_id < 0 ? NULL : banks[active_id];
+        mm_ld_args->active_mswp_id = active_id < 0 ? 0 : active_id;
 
 
 #endif
@@ -414,6 +492,17 @@ int main(int argc, char * argv[]) {
 		pthread_join(dma, NULL);
 	}
 	memory_bank_cleanup();
+#if defined(MM_PAGING) && !defined(MM64)
+	destroy_mm(os.mm);
+#endif
+#ifdef MM_PAGING
+	for (int i = 0; i < PAGING_MAX_MMSWP; ++i)
+		if (banks[i] != NULL) destroy_memphy(banks[i]);
+	destroy_memphy(&mram);
+	free(mm_ld_args);
+#endif
+	free(args);
+	free(cpu);
 
 	/* Stop timer */
 	stop_timer();

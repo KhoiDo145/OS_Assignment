@@ -127,6 +127,11 @@ $(OBJ)/verilated.o: $(VERILATOR_ROOT)/include/verilated.cpp
 $(OBJ)/verilated_%.o: $(VERILATOR_ROOT)/include/verilated_%.cpp
 	$(CXX_MAKE) $(CXXFLAGS) -DDEBUG_ENABLED=1 -I$(VERILATOR_ROOT)/include $< -o $@
 
+.PHONY: check-paging
+check-paging: syscalltbl.lst | $(OBJ)
+	$(CC) -std=gnu11 $(INC) tests/paging32.c $(addprefix $(SRC)/,mm.c mm-vm.c mm-memphy.c libmem.c sys_mem.c sched.c queue.c syscall.c sys_listsyscall.c) -pthread -o $(OBJ)/check-paging
+	$(OBJ)/check-paging
+
 # Prepare objectives container
 $(OBJ):
 	mkdir -p $(OBJ)

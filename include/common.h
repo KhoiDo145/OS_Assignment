@@ -130,6 +130,7 @@ struct krnl_t
 #endif
 #ifdef MM_PAGING
 	struct mm_struct *mm;
+	struct pgn_t *oldest_page, *newest_page;
 	// struct vm_rg_struct symrgtbl[PAGING_MAX_SYMTBL_SZ];
 	struct memphy_struct *mram;
 	struct memphy_struct **mswp;

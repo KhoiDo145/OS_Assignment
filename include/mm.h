@@ -3,11 +3,19 @@
 
 #include "common.h"
 #include "bitops.h"
+#include <errno.h>
+#include <pthread.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+extern pthread_mutex_t mmvm_lock;
+struct memphy_struct *swap_device(struct krnl_t *krnl, addr_t id);
+void track_resident(struct pcb_t *owner, struct pgn_t *node);
+void remove_resident(struct pcb_t *owner, addr_t pgn);
+int free_swap_bank(struct krnl_t *krnl);
+int oldest_evictable(struct krnl_t *krnl, struct pgn_t **victim);
 /* CPU Bus definition */
 #define PAGING_CPU_BUS_WIDTH 22 /* 22bit bus - MAX SPACE 4MB */
 #define PAGING_PAGESZ  256      /* 256B or 8-bits PAGE NUMBER */
@@ -27,6 +35,28 @@ extern "C" {
 /* Lower half: private user space. Upper half: shared kernel space. */
 #define MM_USER_LIMIT ((addr_t)(UINT32_C(1) << (PAGING_CPU_BUS_WIDTH - 1)))
 #endif
+
+enum vm_area_id {
+    VM_AREA_AUTO = -1,
+    VM_AREA_SMALL = 0,
+    VM_AREA_MEDIUM,
+    VM_AREA_LARGE
+};
+
+#define MM_SMALL_MAX_SIZE ((addr_t)256)
+#define MM_MEDIUM_MAX_SIZE ((addr_t)4096)
+#define MM_MEDIUM_BASE ((addr_t)0x040000)
+#define MM_LARGE_BASE ((addr_t)0x0C0000)
+
+static inline addr_t user_vma_max_end(const struct vm_area_struct *area)
+{
+#ifdef MM64
+    (void)area;
+    return MM_USER_LIMIT;
+#else
+    return area->vm_max_end;
+#endif
+}
 
 #define PAGING_SBRK_INIT_SZ PAGING_PAGESZ
 /* PTE BIT */
@@ -110,8 +140,8 @@ extern "C" {
 
 /* Memory range operator */
 /* TODO implement the INCLUDE and OVERLAP checking mechanism */
-#define INCLUDE(x1,x2,y1,y2) (0)
-#define OVERLAP(x1,x2,y1,y2) (0)
+#define INCLUDE(x1,x2,y1,y2) ((x1) <= (y1) && (y2) <= (x2))
+#define OVERLAP(x1,x2,y1,y2) ((x1) < (y2) && (y1) < (x2))
 
 /* VM region prototypes */
 struct vm_rg_struct * init_vm_rg(addr_t rg_start, addr_t rg_end);
@@ -129,6 +159,9 @@ int __swap_cp_page(struct memphy_struct *mpsrc, addr_t srcfpn,
 int swap_out_user_page(struct pcb_t *process, addr_t pgn);
 /* KMEM prototypes */
 addr_t __kmalloc(struct pcb_t *caller, int vmaid, int rgid, addr_t size, addr_t *alloc_addr);
+enum copy_direction { FROM_USER, TO_USER };
+int copy_between_spaces(struct pcb_t *caller, uint32_t source, uint32_t destination,
+                        addr_t offset, addr_t size, enum copy_direction direction);
 addr_t __kmem_cache_alloc(struct pcb_t *caller, int vmaid, int rgid, int cache_pool_id, addr_t *alloc_addr);
 
 /* VM region prototypes */
@@ -172,11 +205,15 @@ int pgwrite(
 		addr_t offset);
 /* Local VM prototypes */
 struct vm_rg_struct * get_symrg_byid(struct mm_struct* mm, int rgid);
+struct vm_rg_struct *get_vm_area_node_at_brk(struct pcb_t *caller, int vmaid, addr_t alignedsz);
 int validate_overlap_vm_area(struct pcb_t *caller, int vmaid, addr_t vmastart, addr_t vmaend);
 int get_free_vmrg_area(struct pcb_t *caller, int vmaid, int size, struct vm_rg_struct *newrg);
 int inc_vma_limit(struct pcb_t *caller, int vmaid, addr_t inc_sz);
+int free_pcb_memph(struct pcb_t *caller);
 int find_victim_page(struct mm_struct* mm, addr_t *pgn);
 struct vm_area_struct *get_vma_by_num(struct mm_struct *mm, int vmaid);
+struct vm_area_struct *get_user_vma_for_range(struct mm_struct *mm, addr_t start,
+                                             addr_t end);
 
 /* MEM/PHY protypes */
 int MEMPHY_get_freefp(struct memphy_struct *mp, addr_t *fpn);
@@ -184,6 +221,7 @@ int MEMPHY_put_freefp(struct memphy_struct *mp, addr_t fpn);
 int MEMPHY_read(struct memphy_struct * mp, addr_t addr, BYTE *value);
 int MEMPHY_write(struct memphy_struct * mp, addr_t addr, BYTE data);
 int MEMPHY_dump(struct memphy_struct * mp);
+void destroy_memphy(struct memphy_struct *mp);
 int init_memphy(struct memphy_struct *mp, addr_t max_size, int randomflg);
 
 /* print list */
